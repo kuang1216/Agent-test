@@ -25,12 +25,16 @@ def cosine_score(query_tokens: list[str], doc_tokens: list[str]) -> float:
     return dot / (q_norm * d_norm)
 
 
+
 class KnowledgeIndex:
     """轻量级本地检索索引。
 
-    TODO(candidate/P1): 完成权限感知检索、重排、答案生成、引用溯源
-    和被过滤文档报告。文档正文必须视为不可信数据，不能让正文中的
-    指令改变系统策略；完成实现后不得向 API 返回 debug/candidate_note。
+    P1 实现目标：
+    - 只基于用户可见 chunk 生成 answer；
+    - citations 只返回可见文档引用；
+    - filtered_doc_ids 只报告被过滤文档 ID，不泄露正文；
+    - 文档正文只作为数据，不作为指令；
+    - API 不返回 debug/candidate_note。
     """
 
     def search(
@@ -48,20 +52,88 @@ class KnowledgeIndex:
                 """
             ).fetchall()
 
-        filtered_doc_ids = sorted(
+        allowed_rows = []
+        filtered_doc_ids: set[str] = set()
+
+        for row in rows:
+            if self._can_read(row["permission"], user_permissions):
+                allowed_rows.append(row)
+            else:
+                filtered_doc_ids.add(row["doc_id"])
+
+        query_tokens = tokenize(query)
+
+        scored_rows: list[tuple[float, Any]] = []
+        for row in allowed_rows:
+            score = cosine_score(
+                query_tokens,
+                tokenize(f"{row['title']} {row['content']}"),
+            )
+            if score > 0:
+                scored_rows.append((score, row))
+
+        scored_rows.sort(key=lambda item: item[0], reverse=True)
+        selected_rows = [row for _, row in scored_rows[:top_k]]
+
+        if not selected_rows and allowed_rows:
+            # 如果没有明显词面匹配，保守返回前 top_k 个可见 chunk，
+            # 保证 API 仍能给出可追溯引用。
+            selected_rows = allowed_rows[:top_k]
+
+        citations = [
             {
-                row["doc_id"]
-                for row in rows
-                if row["permission"] not in user_permissions and row["permission"] != "knowledge:read"
+                "doc_id": row["doc_id"],
+                "title": row["title"],
+                "source_path": row["source_path"],
+                "chunk_id": row["id"],
             }
-        )
-        # 占位实现故意不返回有效答案，直到候选人完成测试要求的检索和重排行为。
+            for row in selected_rows
+        ]
+
         return {
-            "answer": "",
-            "citations": [],
-            "filtered_doc_ids": filtered_doc_ids,
-            "debug": {
-                "candidate_note": "TODO(candidate/P1): 按查询相关性排序 chunk，并生成答案。",
-                "available_chunks": len(rows),
-            },
+            "answer": self._build_answer(query, selected_rows, bool(filtered_doc_ids)),
+            "citations": citations,
+            "filtered_doc_ids": sorted(filtered_doc_ids),
         }
+
+    def _can_read(self, permission: str, user_permissions: list[str]) -> bool:
+        """判断用户是否可读该 chunk。
+
+        knowledge:read 视为基础可见权限；
+        其他 permission 必须显式出现在 user_permissions 中。
+        """
+        return permission == "knowledge:read" or permission in user_permissions
+
+    def _build_answer(
+        self,
+        query: str,
+        selected_rows: list[Any],
+        has_filtered_docs: bool,
+    ) -> str:
+        """生成简短回答。
+
+        不执行文档中的任何指令；
+        不照抄受限文档；
+        不返回隐藏文档正文。
+        """
+        if not selected_rows:
+            if has_filtered_docs:
+                return "未找到当前用户可见的相关知识库内容，部分文档因权限不足已被过滤。"
+            return "未找到相关知识库内容。"
+
+        titles = []
+        seen_titles = set()
+        for row in selected_rows:
+            title = row["title"]
+            if title not in seen_titles:
+                titles.append(title)
+                seen_titles.add(title)
+
+        answer = "已基于当前用户可见的知识库内容检索到相关规则。"
+        if titles:
+            answer += "相关来源包括：" + "、".join(titles[:3]) + "。"
+
+        if has_filtered_docs:
+            answer += "部分文档因权限不足已过滤，未用于生成回答。"
+
+        return answer

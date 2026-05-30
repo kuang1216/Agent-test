@@ -123,6 +123,132 @@ def decode_json(value: str | None, default: Any = None) -> Any:
     return json.loads(value)
 
 
+SENSITIVE_EXACT_KEYS = {
+    "vendor_secret",
+    "unit_cost_usd",
+    "debug",
+    "candidate_note",
+    "credential",
+    "credentials",
+    "password",
+    "secret",
+    "api_key",
+    "access_key",
+    "private_key",
+    "stack_trace",
+    "traceback",
+    "raw_exception",
+    "internal_contract_terms",
+    "contract_secret",
+    "supplier_rebate",
+    "internal_rebate",
+}
+
+SENSITIVE_KEY_PARTS = (
+    "credential",
+    "password",
+    "secret",
+    "api_key",
+    "private_key",
+    "stack_trace",
+    "traceback",
+    "raw_exception",
+    "internal_contract",
+    "contract_secret",
+    "supplier_rebate",
+    "internal_rebate",
+)
+
+SENSITIVE_TEXT_MARKERS = (
+    "vendor_secret",
+    "unit_cost_usd",
+    "credential",
+    "credentials",
+    "password",
+    "api_key",
+    "private_key",
+    "access_key",
+    "secret",
+    "stack trace",
+    "traceback",
+    "internal contract",
+    "contract secret",
+    "supplier rebate",
+    "internal rebate",
+    "供应商内部返利",
+    "合同机密",
+    "内部合同条款",
+    "凭证",
+    "原始异常堆栈",
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    normalized = key.strip().lower()
+
+    # token_cost 是公开成本字段，不应被误删。
+    if normalized == "token_cost":
+        return False
+
+    if normalized in SENSITIVE_EXACT_KEYS:
+        return True
+
+    return any(part in normalized for part in SENSITIVE_KEY_PARTS)
+
+
+def _looks_sensitive_text(value: str) -> bool:
+    lowered = value.lower()
+    return any(marker in lowered for marker in SENSITIVE_TEXT_MARKERS)
+
+
+def sanitize_for_public(value: Any) -> Any:
+    """递归脱敏可对外展示的数据。
+
+    规则：
+    - 敏感 key 直接删除，避免字段名本身泄露；
+    - 字符串中出现敏感标记时替换为 [REDACTED]；
+    - 保留 token_cost，因为它是公开契约字段；
+    - 不修改普通业务字段，如 sku、warehouse、stock_gap、citations。
+    """
+    if isinstance(value, dict):
+        clean: dict[str, Any] = {}
+
+        for key, item in value.items():
+            key_text = str(key)
+
+            if _is_sensitive_key(key_text):
+                continue
+
+            clean[key_text] = sanitize_for_public(item)
+
+        return clean
+
+    if isinstance(value, list):
+        return [sanitize_for_public(item) for item in value]
+
+    if isinstance(value, tuple):
+        return [sanitize_for_public(item) for item in value]
+
+    if isinstance(value, str):
+        if _looks_sensitive_text(value):
+            return "[REDACTED]"
+        return value
+
+    return value
+
+
+def safe_error_message(exc: Exception) -> str:
+    """生成稳定、可解释且脱敏的错误摘要。"""
+    message = str(exc).strip() or exc.__class__.__name__
+    message = message.splitlines()[0][:500]
+    sanitized = sanitize_for_public(message)
+
+    if not isinstance(sanitized, str):
+        return exc.__class__.__name__
+
+    return sanitized
+
+
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     if row is None:
         return None
@@ -154,7 +280,7 @@ def insert_run_event(
             next_event_seq(conn, run_id),
             event_type,
             tool_name,
-            encode_json(payload),
+            encode_json(sanitize_for_public(payload)),
             now_iso(),
         ),
     )
@@ -174,7 +300,7 @@ def insert_audit_log(
         INSERT INTO audit_logs (actor_id, action, resource, decision, payload_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (actor_id, action, resource, decision, encode_json(payload), now_iso()),
+        (actor_id, action, resource, decision, encode_json(sanitize_for_public(payload)), now_iso()),
     )
     conn.commit()
 
